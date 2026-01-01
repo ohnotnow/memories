@@ -124,7 +124,7 @@ function mem() {
 Reload your shell (`source ~/.zshrc`), and now you can just do:
 
 ```bash
-mem "Remember to buy milk"
+mem Remember to buy milk
 mem --list
 mem
 ```
