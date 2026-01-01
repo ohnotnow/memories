@@ -90,14 +90,31 @@ def list_memories(mode: str):
 
     console.print(table)
 
-def delete_memory(mem_id: str, mode: str):
-    """Deletes a memory by ID."""
+def delete_memory(partial_id: str, mode: str):
+    """Deletes a memory by fuzzy ID matching."""
     collection = get_collection(mode)
-    try:
-        collection.delete(ids=[mem_id])
-        rprint(f"[green]Deleted memory {mem_id}[/green]")
-    except Exception as e:
-        rprint(f"[red]Error deleting memory: {e}[/red]")
+    
+    # Fetch all IDs to perform the search
+    all_memories = collection.get()
+    all_ids = all_memories["ids"]
+    
+    # Find matches (substring)
+    matches = [mid for mid in all_ids if partial_id in mid]
+    
+    if len(matches) == 0:
+        rprint(f"[red]No memory found matching ID '{partial_id}'[/red]")
+    elif len(matches) == 1:
+        full_id = matches[0]
+        try:
+            collection.delete(ids=[full_id])
+            rprint(f"[green]Deleted memory:[/green] {full_id}")
+        except Exception as e:
+            rprint(f"[red]Error deleting memory: {e}[/red]")
+    else:
+        rprint(f"[yellow]Ambiguous ID '{partial_id}'. Matches found:[/yellow]")
+        for m in matches:
+            rprint(f" - {m}")
+        rprint("[yellow]Please provide a more specific ID.[/yellow]")
 
 def reset_memories(mode: str):
     """Resets the collection."""
