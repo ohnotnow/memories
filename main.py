@@ -6,33 +6,49 @@ import chromadb
 from litellm import completion
 from dotenv import load_dotenv
 from typing import Optional, List
+from rich.console import Console
+from rich.table import Table
+from rich import print as rprint
 
 # Load environment variables from .env
 load_dotenv()
 
 app = typer.Typer(help="Memories: A simple CLI to record and recall personal facts.", add_completion=False)
+console = Console()
 
 # Initialize ChromaDB persistent storage
 DB_PATH = os.path.join(os.getcwd(), ".chroma_db")
 client = chromadb.PersistentClient(path=DB_PATH)
-# ChromaDB 0.3.x might behave differently, but PersistentClient is standard now.
-collection = client.get_or_create_collection(name="memories")
+
+def get_collection(mode: str):
+    """Get the collection for the specified mode (default: memories)."""
+    return client.get_or_create_collection(name=mode)
 
 def get_model():
     return os.getenv("LLM_MODEL", "openai/gpt-4o-mini")
 
-def add_memory(text: str):
+def add_memory(text: str, mode: str):
     """Adds a new memory to the vector database with a timestamp."""
+    collection = get_collection(mode)
     timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     full_text = f"[{timestamp}] {text}"
+    # Use a human-readable ID prefix + timestamp for uniqueness
+    mem_id = f"{mode}_{int(datetime.datetime.now().timestamp())}"
+    
     collection.add(
         documents=[full_text],
         metadatas=[{"timestamp": timestamp, "original_text": text}],
-        ids=[f"mem_{datetime.datetime.now().timestamp()}"]
+        ids=[mem_id]
     )
+    return mem_id
 
-def query_memories(query_text: str, n_results: int = 10) -> str:
+def query_memories(query_text: str, mode: str, n_results: int = 10) -> str:
     """Retrieves relevant memories for a given query."""
+    collection = get_collection(mode)
+    # Check if collection is empty to avoid errors
+    if collection.count() == 0:
+        return "No memories found."
+
     results = collection.query(
         query_texts=[query_text],
         n_results=n_results
@@ -44,31 +60,106 @@ def query_memories(query_text: str, n_results: int = 10) -> str:
     
     return "\n".join(docs)
 
+def list_memories(mode: str):
+    """Lists recent memories in a table."""
+    collection = get_collection(mode)
+    count = collection.count()
+    if count == 0:
+        rprint(f"[yellow]No memories found in collection '{mode}'.[/yellow]")
+        return
+
+    # Retrieve all (or limit to last 20 for sanity if huge)
+    # ChromaDB get() without args returns everything (limit applies)
+    results = collection.get(limit=20) 
+    
+    ids = results["ids"]
+    metadatas = results["metadatas"]
+    documents = results["documents"]
+
+    table = Table(title=f"Recent Memories ({mode})")
+    table.add_column("ID", style="cyan", no_wrap=True)
+    table.add_column("Timestamp", style="magenta")
+    table.add_column("Memory", style="green")
+
+    for i, doc in enumerate(documents):
+        meta = metadatas[i] if metadatas else {}
+        timestamp = meta.get("timestamp", "Unknown") if meta else "Unknown"
+        # If we have original text in metadata, use it, otherwise display doc
+        text = meta.get("original_text", doc) if meta else doc
+        table.add_row(ids[i], timestamp, text)
+
+    console.print(table)
+
+def delete_memory(mem_id: str, mode: str):
+    """Deletes a memory by ID."""
+    collection = get_collection(mode)
+    try:
+        collection.delete(ids=[mem_id])
+        rprint(f"[green]Deleted memory {mem_id}[/green]")
+    except Exception as e:
+        rprint(f"[red]Error deleting memory: {e}[/red]")
+
+def reset_memories(mode: str):
+    """Resets the collection."""
+    try:
+        client.delete_collection(name=mode)
+        rprint(f"[bold red]Collection '{mode}' has been deleted.[/bold red]")
+    except Exception as e:
+        rprint(f"[red]Error resetting collection: {e}[/red]")
+
 @app.callback(invoke_without_command=True)
 def main(
     ctx: typer.Context,
-    text: Optional[List[str]] = typer.Argument(None, help="The memory text to save.")
+    text: Optional[List[str]] = typer.Argument(None, help="The memory text to save."),
+    mode: str = typer.Option("memories", "--mode", "-m", help="The memory context/collection to use."),
+    list_flag: bool = typer.Option(False, "--list", "-l", help="List recent memories."),
+    delete_id: Optional[str] = typer.Option(None, "--delete", "-d", help="Delete a memory by ID."),
+    reset_flag: bool = typer.Option(False, "--reset", help="Delete all memories in this mode.")
 ):
     """
-    If text is provided, save it as a memory.
-    If no text is provided, start an interactive chat session.
+    Memories: Record and recall personal facts.
+    
+    Examples:
+      rem "My favorite color is blue"       # Save a memory
+      rem                                   # Chat with your memories
+      rem --list                            # See recent memories
+      rem --delete mem_12345                # Delete a specific memory
+      rem --mode work "Meeting at 2pm"      # Save to 'work' collection
+      rem --mode work                       # Chat with 'work' memories
     """
-    if text:
-        memory_content = " ".join(text)
-        add_memory(memory_content)
-        typer.echo(f"Memory saved: \"{memory_content}\"")
+    
+    # Handle flags first
+    if reset_flag:
+        if typer.confirm(f"Are you sure you want to delete ALL memories in '{mode}'?"):
+            reset_memories(mode)
         return
 
-    if ctx.invoked_subcommand is None:
-        interactive_chat()
+    if delete_id:
+        delete_memory(delete_id, mode)
+        return
 
-def interactive_chat():
+    if list_flag:
+        list_memories(mode)
+        return
+
+    # Handle text argument (Add Memory)
+    if text:
+        memory_content = " ".join(text)
+        mem_id = add_memory(memory_content, mode)
+        rprint(f"[green]Memory saved ({mode}):[/green] \"{memory_content}\" [dim]({mem_id})[/dim]")
+        return
+
+    # Default: Chat Mode
+    if ctx.invoked_subcommand is None:
+        interactive_chat(mode)
+
+def interactive_chat(mode: str):
     """Starts an interactive RAG chat session."""
     model = get_model()
-    typer.secho(f"--- Memories Chat (Model: {model}) ---", fg=typer.colors.CYAN)
-    typer.echo("Type 'exit' or 'quit' to end.\n")
+    rprint(f"[bold cyan]--- Memories Chat ({mode}) ---[/bold cyan]")
+    rprint(f"[dim]Model: {model}[/dim]")
+    rprint("Type 'exit' or 'quit' to end.\n")
     
-    # We'll keep a simple chat history
     messages = [
         {
             "role": "system", 
@@ -87,16 +178,13 @@ def interactive_chat():
             break
 
         # RAG: Retrieve context
-        context = query_memories(user_input)
+        context = query_memories(user_input, mode)
         
-        # Build prompt with context
         prompt_with_context = (
             f"Context from memories:\n{context}\n\n"
             f"User query: {user_input}"
         )
         
-        # We don't want to bloat the chat history with the raw context for every turn,
-        # but we need it for the current turn.
         current_messages = messages + [{"role": "user", "content": prompt_with_context}]
 
         try:
@@ -105,14 +193,13 @@ def interactive_chat():
                 bar.update(1)
             
             assistant_message = response.choices[0].message.content
-            typer.secho(f"Rem: {assistant_message}", fg=typer.colors.GREEN)
+            rprint(f"[bold green]Rem:[/bold green] {assistant_message}")
             
-            # Persist the actual conversation (without the injected context block)
             messages.append({"role": "user", "content": user_input})
             messages.append({"role": "assistant", "content": assistant_message})
             
         except Exception as e:
-            typer.secho(f"Error: {e}", fg=typer.colors.RED)
+            rprint(f"[bold red]Error: {e}[/bold red]")
 
 if __name__ == "__main__":
     app()
